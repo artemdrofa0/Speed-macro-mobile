@@ -1,0 +1,155 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project
+        run: |
+          mkdir -p src/main/java/app/glitch src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'glitch'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'app.glitch'
+            compileSdk 34
+            defaultConfig { applicationId 'app.glitch'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Speed Glitch">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Macro" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"/>
+          EOF
+
+          cat > src/main/java/app/glitch/Main.java <<'EOF'
+          package app.glitch;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          public class Main extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+              finish();
+            }
+          }
+          EOF
+
+          cat > src/main/java/app/glitch/Macro.java <<'EOF'
+          package app.glitch;
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.graphics.Path;
+          import android.graphics.Point;
+          import android.os.SystemClock;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.Button;
+
+          public class Macro extends AccessibilityService {
+            // Позиции: доля ширины и высоты экрана
+            static final float JOY_X = 0.12f, JOY_Y = 0.75f;
+            static final float CAM_X = 0.65f, CAM_Y = 0.40f;
+            static final float JUMP_X = 0.92f, JUMP_Y = 0.80f;
+            static final int SWIPE = 160;      // длина свайпа камеры, px
+            static final int HALF_MS = 17;     // один кадр при 60 fps
+            static final int TOTAL_MS = 5000;  // один цикл
+
+            boolean on;
+            long stopped;
+            Button button;
+
+            protected void onServiceConnected() {
+              button = new Button(this);
+              button.setText("START");
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2, -2,
+                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, -3);
+              p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+              button.setOnClickListener(v -> {
+                if (on || SystemClock.uptimeMillis() - stopped < 600) return;
+                on = true;
+                button.setText("ON");
+                button.postDelayed(this::run, 500);
+              });
+              ((WindowManager) getSystemService(WINDOW_SERVICE)).addView(button, p);
+            }
+
+            void run() {
+              if (!on) return;
+              Point s = new Point();
+              ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealSize(s);
+
+              Path cam = new Path();
+              float x = s.x * CAM_X, y = s.y * CAM_Y;
+              cam.moveTo(x, y);
+              for (int i = 0; i < TOTAL_MS / HALF_MS; i++) cam.lineTo(i % 2 == 0 ? x + SWIPE : x, y);
+
+              Path joy = new Path();
+              float jx = s.x * JOY_X, jy = s.y * JOY_Y;
+              joy.moveTo(jx, jy);
+              joy.lineTo(jx + 150, jy);
+              for (int i = 0; i < 5000; i++) joy.lineTo(jx + (i % 2 == 0 ? 152 : 150), jy);
+
+              Path jump = new Path();
+              jump.moveTo(s.x * JUMP_X, s.y * JUMP_Y);
+
+              GestureDescription g = new GestureDescription.Builder()
+                  .addStroke(new GestureDescription.StrokeDescription(joy, 0, TOTAL_MS))
+                  .addStroke(new GestureDescription.StrokeDescription(jump, 100, 60))
+                  .addStroke(new GestureDescription.StrokeDescription(cam, 200, TOTAL_MS - 200))
+                  .build();
+
+              boolean ok = dispatchGesture(g, new GestureResultCallback() {
+                public void onCompleted(GestureDescription d) { run(); }
+                public void onCancelled(GestureDescription d) { stop(); }
+              }, null);
+              if (!ok) stop();
+            }
+
+            void stop() {
+              on = false;
+              stopped = SystemClock.uptimeMillis();
+              button.setText("START");
+            }
+
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() { on = false; }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speed-glitch-apk
+          path: build/outputs/apk/debug/*.apk
